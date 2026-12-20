@@ -1,0 +1,30 @@
+target/*
+vnt/src/proto/*
+common/src/generated_serial_number.rs
+
+# RustRover
+.idea
+# 本地打包产物：源码仓库里只留源码，产物不入库
+ipk/
+*.ipk
+apk/
+*.apk
+.apk-tools/
+*-src.tar.gz
+
+# SDK / 编译残留（把本目录直接当包塞进源码树时可能生成）
+/.built
+/.built_check
+/.prepared
+/.configured_*
+/build_dir/
+/.pkgdir/
+/.quilt_used
+
+# 编辑器与系统临时文件
+*~
+*.swp
+*.bak
+.DS_Store
+/target/
+**/target/
