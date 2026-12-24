@@ -351,22 +351,32 @@ impl RouteTable {
     fn get_route_by_id(&self, index: usize, id: &Ipv4Addr) -> io::Result<Route> {
         if let Some((_count, v)) = self.route_table.read().get(id) {
             if self.first_latency {
+                //优先延迟模式只按时延取第一条
                 if let Some((route, _)) = v.first() {
                     return Ok(*route);
                 }
             } else {
                 let len = v.len();
                 if len != 0 {
-                    let route = &v[index % len].0;
-                    // 跳过默认rt的路由(一般是刚加入的)，这有助于提升稳定性
+                    //列表按(跳数,时延)升序排列，先锁定最小跳数档，只在该档内选通道
+                    //这样已打通的直连通道(时延尚未测出)不会被中继通道抢走
+                    let top_metric = v[0].0.metric;
+                    let top_len = v
+                        .iter()
+                        .take_while(|(route, _)| route.metric == top_metric)
+                        .count();
+                    let route = &v[index % top_len].0;
+                    //同档内优先使用已测出时延的通道
                     if route.rt != DEFAULT_RT {
                         return Ok(*route);
                     }
-                    for (route, _) in v {
+                    for (route, _) in v.iter().take(top_len) {
                         if route.rt != DEFAULT_RT {
                             return Ok(*route);
                         }
                     }
+                    //该档时延都还没测出来,仍然用最小跳数档的通道,不改走其他跳数档
+                    return Ok(v[index % top_len].0);
                 }
             }
         }
@@ -420,18 +430,30 @@ impl RouteTable {
             }
         }
         if exist {
-            list.sort_by_key(|(k, _)| k.rt);
+            self.sort_routes(list);
         } else {
             if !self.first_latency {
                 if route.is_p2p() {
                     //非优先延迟的情况下 添加了直连的则排除非直连的
                     list.retain(|(k, _)| k.is_p2p());
+                } else if list.iter().any(|(k, _)| k.metric <= route.metric) {
+                    //已经有同跳数或更优的通道,不再保留多余的中继通道
+                    //避免数据在多个客户端中继之间来回漂移
+                    return false;
                 }
             };
-            list.sort_by_key(|(k, _)| k.rt);
+            self.sort_routes(list);
             list.push((route, AtomicCell::new(Instant::now())));
         }
         return true;
+    }
+    /// 按(跳数,时延)升序排列;优先延迟模式下仅按时延
+    fn sort_routes(&self, list: &mut Vec<(Route, AtomicCell<Instant>)>) {
+        if self.first_latency {
+            list.sort_by_key(|(k, _)| k.rt);
+        } else {
+            list.sort_by_key(|(k, _)| k.sort_key());
+        }
     }
     // 直接移除会导致通道不稳定，所以废弃这个方法，后面改用多余通道不发心跳包，从而让通道自动过期
     // fn truncate_(&self, list: &mut Vec<(Route, AtomicCell<Instant>)>, len: usize) {

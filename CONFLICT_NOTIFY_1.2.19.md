@@ -1,4 +1,4 @@
-# 1.2.18 子网冲突提示补丁（conflict-notify）
+# 1.2.19 子网冲突提示补丁（conflict-notify）
 
 在 SUBNET_REPORT 补丁（本机 LAN 网段自动上报 + 系统路由）与 conflict-info 补丁（`--info` 显示被忽略网段）基础上，
 本补丁进一步把「被服务端忽略的本机上报网段」与「占用同一网段的对端节点」对应起来。

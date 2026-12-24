@@ -1,4 +1,4 @@
-# 1.2.18 本机上报网段不被对端下发路由劫持（reject-conflict-route）
+# 1.2.19 本机上报网段不被对端下发路由劫持（reject-conflict-route）
 
 在 SUBNET_REPORT（本机 LAN 网段自动上报 + 系统路由）、conflict-info（`--info` 显示被忽略网段）、
 conflict-notify（被忽略网段带上冲突对端虚拟 IP）三个补丁基础上，本补丁修正**服务端下发路由的接收策略**。

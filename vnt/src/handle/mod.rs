@@ -78,6 +78,9 @@ pub struct BaseConfigInfo {
     pub default_interface: LocalInterface,
     // 本机代理的局域网网段，注册时上报给服务端
     pub out_ips: Vec<(u32, u32)>,
+    // 是否自动应用服务端下发的其他节点子网路由，默认开启
+    pub auto_peer_route: bool,
+    pub client_relay: bool,
 }
 
 impl BaseConfigInfo {
@@ -100,6 +103,8 @@ impl BaseConfigInfo {
         allow_wire_guard: bool,
         default_interface: LocalInterface,
         out_ips: Vec<(u32, u32)>,
+        auto_peer_route: bool,
+        client_relay: bool,
     ) -> Self {
         Self {
             name,
@@ -120,6 +125,8 @@ impl BaseConfigInfo {
             allow_wire_guard,
             default_interface,
             out_ips,
+            auto_peer_route,
+            client_relay,
         }
     }
 }

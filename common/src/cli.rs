@@ -79,6 +79,8 @@ pub fn parse_args_config() -> anyhow::Result<Option<(Config, Vec<String>, bool)>
     opts.optopt("", "local-dev", "指定本地ipv4网卡名称", "<NAME>");
     opts.optflag("", "disable-stats", "关闭流量统计");
     opts.optflag("", "allow-wg", "允许接入WireGuard");
+    opts.optflag("", "no-peer-route", "不自动应用其他节点上报的子网路由");
+    opts.optflag("", "no-client-relay", "不启用客户端对等中继(不为其他节点转发数据)");
     //"后台运行时,查看其他设备列表"
     opts.optflag("", "add", "后台运行时,添加地址");
     opts.optflag("", "list", "后台运行时,查看其他设备列表");
@@ -285,6 +287,8 @@ pub fn parse_args_config() -> anyhow::Result<Option<(Config, Vec<String>, bool)>
 
         let disable_stats = matches.opt_present("disable-stats");
         let allow_wire_guard = matches.opt_present("allow-wg");
+        let no_peer_route = matches.opt_present("no-peer-route");
+        let no_client_relay = matches.opt_present("no-client-relay");
         let compressor = if let Some(compressor) = matches.opt_str("compressor").as_ref() {
             Compressor::from_str(compressor)
                 .map_err(|e| anyhow!("{}", e))
@@ -292,7 +296,7 @@ pub fn parse_args_config() -> anyhow::Result<Option<(Config, Vec<String>, bool)>
         } else {
             Compressor::None
         };
-        let config = Config::new(
+        let mut config = Config::new(
             #[cfg(feature = "integrated_tun")]
             #[cfg(target_os = "windows")]
             false,
@@ -328,6 +332,8 @@ pub fn parse_args_config() -> anyhow::Result<Option<(Config, Vec<String>, bool)>
             allow_wire_guard,
             local_dev,
         )?;
+        config.auto_peer_route = !no_peer_route;
+        config.client_relay = !no_client_relay;
         (config, vnt_mapping_list, cmd)
     };
     println!("version {}", vnt::VNT_VERSION);
@@ -375,6 +381,8 @@ fn get_description(key: &str, language: &str) -> String {
         ("--local-dev", ("本地出口网卡的名称", "name of local export network card")),
         ("--disable-stats", ("关闭流量统计", "Disable traffic statistics")),
         ("--allow-wg", ("允许接入WireGuard客户端", "Allow access to WireGuard client")),
+        ("--no-peer-route", ("不自动应用其他节点上报的子网路由,关闭后只路由手动设置的对端网段(如有)", "Do not automatically apply subnet routes reported by other nodes; when off, only manually configured peer subnets are routed")),
+        ("--no-client-relay", ("不启用客户端对等中继,不为其他节点转发数据", "Disable client peer relay; do not forward data for other nodes")),
         ("--list", ("后台运行时,查看其他设备列表", "View list of other devices when running in background")),
         ("--all", ("后台运行时,查看其他设备完整信息", "View complete information of other devices when running in background")),
         ("--info", ("后台运行时,查看当前设备信息", "View information of current device when running in background")),
@@ -569,6 +577,14 @@ fn print_usage(program: &str, _opts: Options) {
     println!(
         "  --allow-wg          {}",
         get_description("--allow-wg", &language)
+    );
+    println!(
+        "  --no-peer-route     {}",
+        get_description("--no-peer-route", &language)
+    );
+    println!(
+        "  --no-client-relay   {}",
+        get_description("--no-client-relay", &language)
     );
     println!();
     #[cfg(feature = "command")]

@@ -159,6 +159,8 @@ impl VntInner {
             config.allow_wire_guard,
             default_interface.clone(),
             config.out_ips.clone(),
+            config.auto_peer_route,
+            config.client_relay,
         );
         // 服务停止管理器
         let stop_manager = {
@@ -314,7 +316,7 @@ impl VntInner {
             let client_cipher = client_cipher.clone();
             let server_cipher = server_cipher.clone();
             //延迟启动
-            scheduler.timeout(Duration::from_secs(3), move |scheduler| {
+            scheduler.timeout(Duration::from_secs(1), move |scheduler| {
                 start(
                     scheduler,
                     context,
@@ -383,7 +385,7 @@ pub fn start<Call: VntCallback>(
         callback,
     );
     // 定时客户端中继检测
-    if !context.use_channel_type().is_only_p2p() {
+    if config_info.client_relay && !context.use_channel_type().is_only_p2p() {
         maintain::client_relay(
             &scheduler,
             context.clone(),

@@ -27,6 +27,10 @@ pub struct Config {
     pub stun_server: Vec<String>,
     pub in_ips: Vec<(u32, u32, Ipv4Addr)>,
     pub out_ips: Vec<(u32, u32)>,
+    // 是否自动应用服务端下发的其他节点子网路由(--no-peer-route 关闭)，默认开启
+    pub auto_peer_route: bool,
+    // 是否启用客户端对等中继(为其他节点转发数据)，默认开启
+    pub client_relay: bool,
     pub password: Option<String>,
     pub mtu: Option<u32>,
     pub protocol: ConnectProtocol,
@@ -141,11 +145,26 @@ impl Config {
                 server_address_str = s.to_string();
                 protocol = ConnectProtocol::TCP;
             }
-            server_address = address_choose(dns_query_all(
+            let address_result = dns_query_all(
                 &server_address_str,
                 name_servers.clone(),
                 &LocalInterface::default(),
-            )?)?;
+            );
+            match address_result {
+                Ok(address) => match address_choose(address) {
+                    Ok(resolved_address) => {
+                        server_address = resolved_address;
+                    }
+                    Err(e) => {
+                        log::error!("选择服务器地址失败: {}", e);
+                        println!("选择服务器地址失败: {}", e);
+                    }
+                },
+                Err(e) => {
+                    log::error!("DNS解析失败: {}", e);
+                    println!("DNS解析失败: {}", e);
+                }
+            }
         }
         #[cfg(feature = "port_mapping")]
         let port_mapping_list = crate::port_mapping::convert(port_mapping_list)?;
@@ -200,6 +219,8 @@ impl Config {
             allow_wire_guard,
             local_ipv4,
             local_interface,
+            auto_peer_route: true,
+            client_relay: true,
         })
     }
 }

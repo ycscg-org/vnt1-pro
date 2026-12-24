@@ -88,19 +88,26 @@ fn heartbeat0(
                 continue;
             }
         };
-        for (index, route) in routes.iter().enumerate() {
-            let limit = if context.first_latency() {
-                channel_num + 1
-            } else {
-                channel_num
-            };
-            if index >= limit {
+        let limit = if context.first_latency() {
+            channel_num + 1
+        } else {
+            channel_num
+        };
+        // 每个跳数档至少发一条心跳,余下额度再按(跳数,时延)顺序分配
+        // 这样刚建立、排在中继之后的直连通道也能及时测出时延,不会被空闲淘汰
+        let mut sent = 0;
+        let mut last_metric: Option<u8> = None;
+        for route in routes.iter() {
+            let new_metric = last_metric != Some(route.metric);
+            if !new_metric && sent >= limit {
                 // 多余的通道不再发送心跳包,让它自动过期
-                break;
+                continue;
             }
             if let Err(e) = context.send_by_key(&net_packet, route.route_key()) {
                 log::warn!("heartbeat err={:?}", e)
             }
+            sent += 1;
+            last_metric = Some(route.metric);
         }
     }
     let peer_list = { device_map.lock().1.clone() };

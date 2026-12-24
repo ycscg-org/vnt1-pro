@@ -7,11 +7,14 @@ use anyhow::Context;
 
 /// 处理客户端中转包
 #[derive(Clone)]
-pub struct TurnPacketHandler {}
+pub struct TurnPacketHandler {
+    // 是否启用客户端对等中继(为其他节点转发数据)
+    enabled: bool,
+}
 
 impl TurnPacketHandler {
-    pub fn new() -> Self {
-        Self {}
+    pub fn new(enabled: bool) -> Self {
+        Self { enabled }
     }
 }
 
@@ -24,6 +27,10 @@ impl PacketHandler for TurnPacketHandler {
         context: &ChannelContext,
         _current_device: &CurrentDeviceInfo,
     ) -> anyhow::Result<()> {
+        if !self.enabled {
+            // 已关闭客户端对等中继，不转发其他节点的数据
+            return Ok(());
+        }
         // ttl减一
         let ttl = net_packet.incr_ttl();
         if ttl > 0 {

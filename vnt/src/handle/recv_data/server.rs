@@ -521,31 +521,35 @@ impl<Call: VntCallback, Device: DeviceWrite> ServerPacketHandler<Call, Device> {
             .map(|(network, mask)| (*mask & *network, *mask))
             .collect();
         let mut peer_routes = Vec::new();
-        for info in ip_list.iter() {
-            if info.virtual_ip == my_ip {
-                //跳过本机自己上报的网段
-                continue;
-            }
-            for (network, mask) in info.out_ips.iter() {
-                if *mask == 0 {
+        //关闭"自动应用其他节点上报的子网路由"后，不再自动添加这些路由(此时只保留 -i 手动设置的入站网段)
+        if self.config_info.auto_peer_route {
+            for info in ip_list.iter() {
+                if info.virtual_ip == my_ip {
+                    //跳过本机自己上报的网段
                     continue;
                 }
-                let net = *mask & *network;
-                //按掩码归一化后与本机任一上报网段有地址重叠，即认定冲突并丢弃该条
-                if my_out_ips
-                    .iter()
-                    .any(|(dest, m)| (*m & *mask) & *dest == (*m & *mask) & net)
-                {
-                    log::warn!(
-                        "服务端下发的子网路由 {}/{} 与本机上报网段重叠，已丢弃该条(目标节点 {})",
-                        Ipv4Addr::from(net),
-                        mask.count_ones(),
-                        info.virtual_ip
-                    );
-                    continue;
+                for (network, mask) in info.out_ips.iter() {
+                    if *mask == 0 {
+                        continue;
+                    }
+                    let net = *mask & *network;
+                    //按掩码归一化后与本机任一上报网段有地址重叠，即认定冲突并丢弃该条
+                    if my_out_ips
+                        .iter()
+                        .any(|(dest, m)| (*m & *mask) & *dest == (*m & *mask) & net)
+                    {
+                        log::warn!(
+                            "服务端下发的子网路由 {}/{} 与本机上报网段重叠，已丢弃该条(目标节点 {})",
+                            Ipv4Addr::from(net),
+                            mask.count_ones(),
+                            info.virtual_ip
+                        );
+                        continue;
+                    }
+                    peer_routes.push((net, *mask, info.virtual_ip));
                 }
-                peer_routes.push((net, *mask, info.virtual_ip));
             }
+
         }
         let (added, removed) = self.external_route.set_peer_routes(peer_routes);
         self.sync_system_route(&added, &removed);
