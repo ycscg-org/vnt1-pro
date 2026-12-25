@@ -134,6 +134,11 @@ fn check_gateway_channel<Call: VntCallback>(
             current_device =
                 domain_request0(current_device_info, config, context.default_interface());
         }
+        // 断线重连：换出一组新的本地源端口，让 NAT 重新建立映射。
+        // 否则旧源端口对应的映射老化后，握手包会被网关直接丢弃，永远连不上。
+        if let Err(e) = context.replace_main_udp_socket(context.default_interface()) {
+            log::warn!("重建主通道 socket 失败:{:?}", e);
+        }
         //需要重连
         call.connect(ConnectInfo::new(*count, current_device.connect_server));
         log::info!("发送握手请求,{:?}", config);
