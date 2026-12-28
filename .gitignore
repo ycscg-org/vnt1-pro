@@ -1,11 +1,14 @@
-target/
-ipk/
-apk/
-*.ipk
-*.apk
-vnt/src/proto/
+target/*
+vnt/src/proto/*
 common/src/generated_serial_number.rs
-.idea/
-.vscode/
-*.iml
-mipsel-linux-muslsf-cross/
+
+# RustRover
+.idea
+
+# 本地打包产物：源码仓库里只留源码，产物不入库
+ipk/
+*.ipk
+apk/
+*.apk
+.apk-tools/
+*-src.tar.gz

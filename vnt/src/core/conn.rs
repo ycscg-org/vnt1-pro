@@ -48,7 +48,7 @@ impl Vnt {
         callback: Call,
         device: Device,
     ) -> anyhow::Result<Self> {
-        let inner = Arc::new(VntInner::new_device(config, callback, device)?);
+        let inner = Arc::new(VntInner::new_device0(config, callback, device)?);
         Ok(Self { inner })
     }
 }
@@ -91,7 +91,7 @@ impl VntInner {
     ) -> anyhow::Result<Self> {
         VntInner::new_device0(config, callback, device)
     }
-    fn new_device0<Call: VntCallback, Device: DeviceWrite>(
+    pub(crate) fn new_device0<Call: VntCallback, Device: DeviceWrite>(
         config: Config,
         callback: Call,
         device: Device,
@@ -158,6 +158,7 @@ impl VntInner {
             config.device_name.clone(),
             config.allow_wire_guard,
             default_interface.clone(),
+            config.hook.clone(),
             config.out_ips.clone(),
             config.auto_peer_route,
             config.client_relay,
@@ -199,6 +200,14 @@ impl VntInner {
         let udp_ports = context.main_local_udp_port()?;
         let tcp_port = tcp_listener.local_addr()?.port();
         //nat检测工具
+        // ws/wss无法走UDP，不能把服务地址追加为stun服务器
+        let server_stun_addr = if config.protocol.is_transport()
+            && !config.server_address.ip().is_unspecified()
+        {
+            Some(config.server_address)
+        } else {
+            None
+        };
         let nat_test = NatTest::new(
             context.channel_num(),
             config.stun_server.clone(),
@@ -208,6 +217,9 @@ impl VntInner {
             tcp_port,
             config.local_ipv4.is_none(),
             config.punch_model,
+            server_stun_addr,
+            config.name_servers.clone(),
+            context.default_interface().clone(),
         );
         // 定时器
         let scheduler = Scheduler::new(stop_manager.clone())?;
@@ -271,6 +283,7 @@ impl VntInner {
             handshake.clone(),
             #[cfg(feature = "integrated_tun")]
             tun_device_helper,
+            config.disable_relay,
         );
 
         //初始化网络数据通道
@@ -294,9 +307,11 @@ impl VntInner {
             current_device.clone(),
             config_info.clone(),
             connect_util.clone(),
+            udp_socket_sender.clone(),
             callback.clone(),
             0,
             handshake,
+            nat_test.clone(),
         );
         {
             let context = context.clone();
@@ -382,6 +397,7 @@ pub fn start<Call: VntCallback>(
         idle,
         context.clone(),
         current_device.clone(),
+        config_info.clone(),
         callback,
     );
     // 定时客户端中继检测
@@ -498,9 +514,59 @@ impl VntInner {
             .map(|v| v.get_all_history())
     }
     pub fn stop(&self) {
+        log::info!("VNT 正在停止");
+        if let Some(hook) = crate::util::HookInfo::new(self.config.hook.as_deref(), "stop") {
+            #[cfg(all(
+                feature = "integrated_tun",
+                any(target_os = "windows", target_os = "linux", target_os = "macos")
+            ))]
+            let hook = hook.tun_name(Some(
+                self.config
+                    .device_name
+                    .clone()
+                    .unwrap_or_else(|| "vnt-tun".into()),
+            ));
+            let current_device = self.current_device.load();
+            let virtual_ip = if current_device.virtual_ip.is_unspecified() {
+                None
+            } else {
+                Some(current_device.virtual_ip)
+            };
+            crate::util::run_hook(
+                hook.device_name(Some(self.config.name.clone()))
+                    .device_id(Some(self.config.device_id.clone()))
+                    .virtual_ip(virtual_ip)
+                    .server_addr(Some(self.config.server_address_str.clone()))
+                    .remote_addr(Some(current_device.connect_server))
+                    .reason("stop"),
+            );
+        }
+
+        // Windows 平台：清理防火墙规则和虚拟网卡
+        #[cfg(all(target_os = "windows", feature = "integrated_tun"))]
+        {
+            let device_name = self.config.device_name.as_deref().unwrap_or("vnt-tun");
+
+            // 清理防火墙规则
+            let firewall_manager =
+                crate::tun_tap_device::windows_firewall::WindowsFirewallManager::new(device_name);
+            if let Err(e) = firewall_manager.cleanup_all() {
+                log::warn!("清理防火墙规则失败: {:?}", e);
+            }
+
+            // 删除虚拟网卡
+            let adapter_manager =
+                crate::tun_tap_device::windows_adapter::WindowsAdapterManager::new(device_name);
+            if let Err(e) = adapter_manager.remove_adapter() {
+                log::warn!("删除虚拟网卡失败: {:?}", e);
+            }
+        }
+
         //退出协助回收资源
         let _ = self.context.lock().take();
-        self.stop_manager.stop()
+        self.stop_manager.stop();
+
+        log::info!("VNT 已停止");
     }
     pub fn is_stopped(&self) -> bool {
         self.stop_manager.is_stopped()
@@ -540,6 +606,25 @@ impl VntInner {
 
 impl Drop for VntInner {
     fn drop(&mut self) {
+        log::info!("VNT 正在停止");
+
+        // Windows 平台：清理防火墙规则和虚拟网卡
+        #[cfg(all(target_os = "windows", feature = "integrated_tun"))]
+        {
+            let device_name = self.config.device_name.as_deref().unwrap_or("vnt-tun");
+
+            // 清理防火墙规则（只需要 device_name）
+            let firewall_manager =
+                crate::tun_tap_device::windows_firewall::WindowsFirewallManager::new(device_name);
+            let _ = firewall_manager.cleanup_all();
+
+            // 删除虚拟网卡
+            let adapter_manager =
+                crate::tun_tap_device::windows_adapter::WindowsAdapterManager::new(device_name);
+            let _ = adapter_manager.remove_adapter();
+        }
+
         self.stop();
+        log::info!("VNT 已停止");
     }
 }

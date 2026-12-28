@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use std::{io, thread};
 
 use crossbeam_utils::atomic::AtomicCell;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use rand::Rng;
 
 use crate::channel::punch::NatType;
@@ -49,7 +49,7 @@ impl ChannelContext {
             })
             .unwrap_or(0);
         let inner = ContextInner {
-            main_udp_socket: RwLock::new(main_udp_socket),
+            main_udp_socket,
             v4_len,
             sub_udp_socket: RwLock::new(Vec::new()),
             packet_map: RwLock::new(FnvHashMap::default()),
@@ -61,8 +61,7 @@ impl ChannelContext {
             down_traffic_meter,
             default_interface,
             default_route_key: AtomicCell::default(),
-            main_socket_sender: Mutex::new(None),
-            main_rebuild_at: AtomicCell::new(None),
+            default_local_port: AtomicCell::default(),
         };
         Self {
             inner: Arc::new(inner),
@@ -84,7 +83,7 @@ const PACKET_LOSS_RATE_DENOMINATOR: u32 = 100_0000;
 
 pub struct ContextInner {
     // 核心udp socket
-    pub(crate) main_udp_socket: RwLock<Vec<UdpSocket>>,
+    pub(crate) main_udp_socket: Vec<UdpSocket>,
     v4_len: usize,
     // 对称网络增加的udp socket
     sub_udp_socket: RwLock<Vec<UdpSocket>>,
@@ -102,10 +101,7 @@ pub struct ContextInner {
     pub(crate) down_traffic_meter: Option<TrafficMeterMultiAddress>,
     default_interface: LocalInterface,
     default_route_key: AtomicCell<Option<RouteKey>>,
-    // 主通道重建通道：重连时把新 socket 交给接收线程重新注册
-    main_socket_sender: Mutex<Option<AcceptSocketSender<Option<Vec<mio::net::UdpSocket>>>>>,
-    // 上次重建主通道的时刻，用于节流，避免频繁更换源端口
-    main_rebuild_at: AtomicCell<Option<Instant>>,
+    default_local_port: AtomicCell<Option<u16>>,
 }
 
 impl ContextInner {
@@ -116,7 +112,31 @@ impl ContextInner {
         &self.default_interface
     }
     pub fn set_default_route_key(&self, route_key: RouteKey) {
+        if let Some(local_port) = self.local_port_by_key(&route_key) {
+            self.default_local_port.store(Some(local_port));
+        }
         self.default_route_key.store(Some(route_key));
+    }
+    pub fn clear_default_route_key(&self) {
+        if let Some(route_key) = self.default_route_key.load() {
+            if route_key.protocol().is_base_tcp() {
+                self.packet_map.write().remove(&route_key);
+            }
+        }
+        self.default_route_key.store(None);
+    }
+    /// 若指定的路由键正是当前默认通道，则清除默认通道，
+    /// 避免连接断开后握手/心跳仍持续发往已失效的连接
+    pub fn clear_default_route_key_if(&self, route_key: &RouteKey) {
+        let _ = self
+            .default_route_key
+            .compare_exchange(Some(*route_key), None);
+    }
+    pub fn set_default_local_port(&self, local_port: Option<u16>) {
+        self.default_local_port.store(local_port);
+    }
+    pub fn default_local_port(&self) -> Option<u16> {
+        self.default_local_port.load()
     }
     /// 通过sub_udp_socket是否为空来判断是否为锥形网络
     pub fn is_cone(&self) -> bool {
@@ -126,7 +146,7 @@ impl ContextInner {
         self.protocol
     }
     pub fn is_udp_main(&self, route_key: &RouteKey) -> bool {
-        route_key.protocol().is_udp() && route_key.index < self.main_udp_socket.read().len()
+        route_key.protocol().is_udp() && route_key.index < self.main_udp_socket.len()
     }
     pub fn first_latency(&self) -> bool {
         self.route_table.first_latency
@@ -170,61 +190,45 @@ impl ContextInner {
         }
         Ok(())
     }
-    /// 注册主通道重建通道（由 udp 接收线程启动时写入）
-    pub fn set_main_socket_sender(
+    pub fn reset_reconnect_udp_socket(
         &self,
-        sender: AcceptSocketSender<Option<Vec<mio::net::UdpSocket>>>,
-    ) {
-        *self.main_socket_sender.lock() = Some(sender);
-    }
-    /// 重建主通道 socket，换出一组新的本地源端口。
-    /// 断线重连时旧源端口对应的 NAT 映射可能已经老化，
-    /// 只有重新绑定端口，网关才会重建映射、恢复正常收发。
-    pub fn replace_main_udp_socket(&self, default_interface: &LocalInterface) -> anyhow::Result<()> {
-        const MIN_REBUILD_INTERVAL: Duration = Duration::from_secs(15);
-        let now = Instant::now();
-        if let Some(last) = self.main_rebuild_at.load() {
-            if now.duration_since(last) < MIN_REBUILD_INTERVAL {
-                return Ok(());
+        udp_socket_sender: &AcceptSocketSender<Option<Vec<mio::net::UdpSocket>>>,
+        server_addr: SocketAddr,
+    ) -> anyhow::Result<(usize, u16)> {
+        let mut write_guard = self.sub_udp_socket.write();
+        let index = self.main_len();
+        let mut vec = Vec::with_capacity(2);
+        if self.main_udp_socket.len() > self.v4_len {
+            let (udp_v4, udp_v6) = crate::channel::bind_udp_v4_and_v6(0, &self.default_interface)?;
+            let port = udp_v4.local_addr()?.port();
+            vec.push(udp_v4);
+            vec.push(udp_v6);
+            let mut mio_vec = Vec::with_capacity(vec.len());
+            for udp in vec.iter() {
+                mio_vec.push(mio::net::UdpSocket::from_std(udp.try_clone()?));
             }
-        }
-        self.main_rebuild_at.store(Some(now));
-        let has_v6 = self.main_udp_socket.read().len() > self.v4_len;
-        let mut socket_v4 = Vec::with_capacity(self.v4_len);
-        let mut socket_v6 = Vec::with_capacity(self.v4_len);
-        for _ in 0..self.v4_len {
-            if has_v6 {
-                let (v4, v6) = crate::channel::bind_udp_v4_and_v6(0, default_interface)?;
-                socket_v4.push(v4);
-                socket_v6.push(v6);
+            udp_socket_sender.try_add_socket(Some(mio_vec))?;
+            *write_guard = vec;
+            let index = if server_addr.is_ipv6() {
+                index + 1
             } else {
-                let socket =
-                    crate::channel::socket::bind_udp("0.0.0.0:0".parse().unwrap(), default_interface)?;
-                let socket: UdpSocket = socket.into();
-                socket_v4.push(socket);
-            }
+                index
+            };
+            Ok((index, port))
+        } else {
+            let udp = crate::channel::socket::bind_udp(
+                "0.0.0.0:0".parse().unwrap(),
+                &self.default_interface,
+            )?;
+            let udp: UdpSocket = udp.into();
+            let port = udp.local_addr()?.port();
+            let mut mio_vec = Vec::with_capacity(1);
+            mio_vec.push(mio::net::UdpSocket::from_std(udp.try_clone()?));
+            vec.push(udp);
+            udp_socket_sender.try_add_socket(Some(mio_vec))?;
+            *write_guard = vec;
+            Ok((index, port))
         }
-        let mut sockets = Vec::with_capacity(socket_v4.len() + socket_v6.len());
-        sockets.append(&mut socket_v4);
-        sockets.append(&mut socket_v6);
-        // 先交给接收线程重新注册，旧 socket 会被它注销
-        if let Some(sender) = self.main_socket_sender.lock().as_ref() {
-            let mut mio_sockets = Vec::with_capacity(sockets.len());
-            for udp in sockets.iter() {
-                // 与 main_udp_listen0 一致:先 clone 出 std socket 并置非阻塞,再交给 mio
-                let udp_socket = udp.try_clone()?;
-                udp_socket.set_nonblocking(true)?;
-                let mio_udp = mio::net::UdpSocket::from_std(udp_socket);
-                mio_sockets.push(mio_udp);
-            }
-            sender.try_add_socket(Some(mio_sockets))?;
-        }
-        // 再替换发送侧持有的 socket
-        *self.main_udp_socket.write() = sockets;
-        if let Ok(ports) = self.main_local_udp_port() {
-            log::info!("主通道 socket 已重建,新监听端口:{:?}", ports);
-        }
-        Ok(())
     }
     #[inline]
     pub fn channel_num(&self) -> usize {
@@ -232,13 +236,12 @@ impl ContextInner {
     }
     #[inline]
     pub fn main_len(&self) -> usize {
-        self.main_udp_socket.read().len()
+        self.main_udp_socket.len()
     }
     /// 获取核心udp监听的端口，用于其他客户端连接
     pub fn main_local_udp_port(&self) -> io::Result<Vec<u16>> {
-        let sockets = self.main_udp_socket.read();
-        let mut ports = Vec::with_capacity(self.v4_len);
-        for udp in sockets[..self.v4_len].iter() {
+        let mut ports = Vec::new();
+        for udp in self.main_udp_socket[..self.v4_len].iter() {
             ports.push(udp.local_addr()?.port())
         }
         Ok(ports)
@@ -254,12 +257,26 @@ impl ContextInner {
         }
     }
     pub fn send_main_udp(&self, index: usize, buf: &[u8], addr: SocketAddr) -> io::Result<()> {
-        let sockets = self.main_udp_socket.read();
-        if let Some(udp) = sockets.get(index) {
+        if let Some(udp) = self.main_udp_socket.get(index) {
             udp.send_to(buf, addr)?;
             Ok(())
         } else {
             Err(io::Error::new(io::ErrorKind::Other, "overflow"))
+        }
+    }
+    pub fn local_port_by_key(&self, route_key: &RouteKey) -> Option<u16> {
+        match route_key.protocol() {
+            ConnectProtocol::UDP => {
+                if let Some(udp) = self.main_udp_socket.get(route_key.index) {
+                    udp.local_addr().ok().map(|addr| addr.port())
+                } else {
+                    self.sub_udp_socket
+                        .read()
+                        .get(route_key.index.checked_sub(self.main_len())?)
+                        .and_then(|udp| udp.local_addr().ok().map(|addr| addr.port()))
+                }
+            }
+            ConnectProtocol::TCP | ConnectProtocol::WS | ConnectProtocol::WSS => None,
         }
     }
     /// 将数据发送到默认通道，一般发往服务器才用此方法
@@ -268,8 +285,18 @@ impl ContextInner {
         buf: &NetPacket<B>,
         addr: SocketAddr,
     ) -> io::Result<()> {
+        let mut metered = false;
         if self.protocol.is_udp() {
-            if addr.is_ipv4() {
+            if let Some(key) = self.default_route_key.load() {
+                if key.protocol().is_udp() && key.addr == addr {
+                    self.send_by_key(buf, key)?;
+                    metered = true;
+                } else if addr.is_ipv4() {
+                    self.send_main_udp(0, buf.buffer(), addr)?
+                } else {
+                    self.send_main_udp(self.v4_len, buf.buffer(), addr)?
+                }
+            } else if addr.is_ipv4() {
                 self.send_main_udp(0, buf.buffer(), addr)?
             } else {
                 self.send_main_udp(self.v4_len, buf.buffer(), addr)?
@@ -284,8 +311,10 @@ impl ContextInner {
                 ));
             }
         }
-        if let Some(up_traffic_meter) = &self.up_traffic_meter {
-            up_traffic_meter.add_traffic(buf.destination(), buf.data_len());
+        if !metered {
+            if let Some(up_traffic_meter) = &self.up_traffic_meter {
+                up_traffic_meter.add_traffic(buf.destination(), buf.data_len());
+            }
         }
         Ok(())
     }
@@ -364,14 +393,14 @@ impl ContextInner {
     ) -> io::Result<()> {
         match route_key.protocol() {
             ConnectProtocol::UDP => {
-                let sockets = self.main_udp_socket.read();
-                if let Some(main_udp) = sockets.get(route_key.index) {
+                if let Some(main_udp) = self.main_udp_socket.get(route_key.index) {
                     main_udp.send_to(buf.buffer(), route_key.addr)?;
-                    drop(sockets);
                 } else {
-                    drop(sockets);
-                    let sub_sockets = self.sub_udp_socket.read();
-                    if let Some(udp) = sub_sockets.get(route_key.index - self.main_len()) {
+                    if let Some(udp) = self
+                        .sub_udp_socket
+                        .read()
+                        .get(route_key.index - self.main_len())
+                    {
                         udp.send_to(buf.buffer(), route_key.addr)?;
                     } else {
                         Err(io::Error::from(io::ErrorKind::NotFound))?
@@ -415,32 +444,22 @@ impl RouteTable {
     fn get_route_by_id(&self, index: usize, id: &Ipv4Addr) -> io::Result<Route> {
         if let Some((_count, v)) = self.route_table.read().get(id) {
             if self.first_latency {
-                //优先延迟模式只按时延取第一条
                 if let Some((route, _)) = v.first() {
                     return Ok(*route);
                 }
             } else {
                 let len = v.len();
                 if len != 0 {
-                    //列表按(跳数,时延)升序排列，先锁定最小跳数档，只在该档内选通道
-                    //这样已打通的直连通道(时延尚未测出)不会被中继通道抢走
-                    let top_metric = v[0].0.metric;
-                    let top_len = v
-                        .iter()
-                        .take_while(|(route, _)| route.metric == top_metric)
-                        .count();
-                    let route = &v[index % top_len].0;
-                    //同档内优先使用已测出时延的通道
+                    let route = &v[index % len].0;
+                    // 跳过默认rt的路由(一般是刚加入的)，这有助于提升稳定性
                     if route.rt != DEFAULT_RT {
                         return Ok(*route);
                     }
-                    for (route, _) in v.iter().take(top_len) {
+                    for (route, _) in v {
                         if route.rt != DEFAULT_RT {
                             return Ok(*route);
                         }
                     }
-                    //该档时延都还没测出来,仍然用最小跳数档的通道,不改走其他跳数档
-                    return Ok(v[index % top_len].0);
                 }
             }
         }
@@ -494,30 +513,18 @@ impl RouteTable {
             }
         }
         if exist {
-            self.sort_routes(list);
+            list.sort_by_key(|(k, _)| k.rt);
         } else {
             if !self.first_latency {
                 if route.is_p2p() {
                     //非优先延迟的情况下 添加了直连的则排除非直连的
                     list.retain(|(k, _)| k.is_p2p());
-                } else if list.iter().any(|(k, _)| k.metric <= route.metric) {
-                    //已经有同跳数或更优的通道,不再保留多余的中继通道
-                    //避免数据在多个客户端中继之间来回漂移
-                    return false;
                 }
             };
-            self.sort_routes(list);
+            list.sort_by_key(|(k, _)| k.rt);
             list.push((route, AtomicCell::new(Instant::now())));
         }
         return true;
-    }
-    /// 按(跳数,时延)升序排列;优先延迟模式下仅按时延
-    fn sort_routes(&self, list: &mut Vec<(Route, AtomicCell<Instant>)>) {
-        if self.first_latency {
-            list.sort_by_key(|(k, _)| k.rt);
-        } else {
-            list.sort_by_key(|(k, _)| k.sort_key());
-        }
     }
     // 直接移除会导致通道不稳定，所以废弃这个方法，后面改用多余通道不发心跳包，从而让通道自动过期
     // fn truncate_(&self, list: &mut Vec<(Route, AtomicCell<Instant>)>, len: usize) {

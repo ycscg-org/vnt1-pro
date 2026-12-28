@@ -16,12 +16,12 @@ use crate::channel::handler::RecvChannelHandler;
 use crate::channel::sender::PacketSender;
 use crate::channel::socket::create_tcp0;
 use crate::channel::{ConnectProtocol, RouteKey, BUFFER_SIZE, TCP_MAX_PACKET_SIZE};
-use crate::util::StopManager;
+use crate::util::{run_hook, HookInfo, StopManager};
 
 /// 监听tcp端口，等待客户端连接
 pub fn tcp_listen<H>(
     tcp_server: std::net::TcpListener,
-    receiver: Receiver<(Vec<u8>, Option<u16>, SocketAddr)>,
+    receiver: Receiver<(Vec<u8>, Option<u16>, SocketAddr, Option<HookInfo>)>,
     recv_handler: H,
     context: ChannelContext,
     stop_manager: StopManager,
@@ -67,14 +67,14 @@ where
 }
 
 async fn connect_tcp_handle<H>(
-    mut receiver: Receiver<(Vec<u8>, Option<u16>, SocketAddr)>,
+    mut receiver: Receiver<(Vec<u8>, Option<u16>, SocketAddr, Option<HookInfo>)>,
     recv_handler: H,
     context: ChannelContext,
     listener_bind_port: u16,
 ) where
     H: RecvChannelHandler,
 {
-    while let Some((data, bind_port, addr)) = receiver.recv().await {
+    while let Some((data, bind_port, addr, hook)) = receiver.recv().await {
         let recv_handler = recv_handler.clone();
         let context = context.clone();
         let bind_port = if let Some(bind_port) = bind_port {
@@ -83,8 +83,32 @@ async fn connect_tcp_handle<H>(
             listener_bind_port
         };
         tokio::spawn(async move {
-            if let Err(e) = connect_tcp0(data, addr, recv_handler, context, bind_port).await {
-                log::warn!("连接失败,链接终止:{:?},{:?}", addr, e);
+            match connect_tcp0(
+                data.clone(),
+                addr,
+                recv_handler.clone(),
+                context.clone(),
+                bind_port,
+                hook.clone(),
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(e) if bind_port != 0 => {
+                    // 首次建连失败（本地端口被占用或该四元组不可用）时，立即改用随机源端口重试一次，
+                    // 不必等重连次数累积到 VNT_REBIND 阈值，避免离线后长时间无法重连
+                    log::warn!(
+                        "本地端口{}连接失败,改用随机源端口重试:{:?},{:?}",
+                        bind_port, addr, e
+                    );
+                    if let Err(e) = connect_tcp0(data, addr, recv_handler, context, 0, hook).await
+                    {
+                        log::warn!("连接失败,链接终止:{:?},{:?}", addr, e);
+                    }
+                }
+                Err(e) => {
+                    log::warn!("连接失败,链接终止:{:?},{:?}", addr, e);
+                }
             }
         });
     }
@@ -96,6 +120,7 @@ async fn connect_tcp0<H>(
     recv_handler: H,
     context: ChannelContext,
     bind_port: u16,
+    hook: Option<HookInfo>,
 ) -> anyhow::Result<()>
 where
     H: RecvChannelHandler,
@@ -112,6 +137,11 @@ where
         create_tcp0(addr.is_ipv4(), 0, context.default_interface())?
     };
     let mut stream = tokio::time::timeout(Duration::from_secs(3), socket.connect(addr)).await??;
+    let local_port = stream.local_addr().ok().map(|addr| addr.port());
+    context.set_default_local_port(local_port);
+    if let Some(hook) = hook {
+        run_hook(hook.local_port(local_port).remote_addr(Some(addr)));
+    }
     tcp_write(&mut stream, &data).await?;
 
     tcp_stream_handle(stream, addr, recv_handler, context).await;
@@ -170,6 +200,9 @@ pub async fn tcp_stream_handle<H>(
             log::warn!("tcp_read {:?} {local:?}-{addr}", e)
         }
         context.packet_map.write().remove(&route_key);
+        // 连接已结束：若它正被当作默认通道，立即清除，
+        // 否则后续握手/心跳会持续发往失效的连接并刷 NotFound 错误
+        context.clear_default_route_key_if(&route_key);
     });
 }
 

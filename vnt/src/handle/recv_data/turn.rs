@@ -8,13 +8,12 @@ use anyhow::Context;
 /// 处理客户端中转包
 #[derive(Clone)]
 pub struct TurnPacketHandler {
-    // 是否启用客户端对等中继(为其他节点转发数据)
-    enabled: bool,
+    disable_relay: bool,
 }
 
 impl TurnPacketHandler {
-    pub fn new(enabled: bool) -> Self {
-        Self { enabled }
+    pub fn new(disable_relay: bool) -> Self {
+        Self { disable_relay }
     }
 }
 
@@ -27,8 +26,8 @@ impl PacketHandler for TurnPacketHandler {
         context: &ChannelContext,
         _current_device: &CurrentDeviceInfo,
     ) -> anyhow::Result<()> {
-        if !self.enabled {
-            // 已关闭客户端对等中继，不转发其他节点的数据
+        // 如果禁用中继,直接返回
+        if self.disable_relay {
             return Ok(());
         }
         // ttl减一

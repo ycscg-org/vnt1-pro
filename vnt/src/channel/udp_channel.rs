@@ -219,26 +219,22 @@ fn main_udp_listen<H>(
 where
     H: RecvChannelHandler,
 {
-    let (socket_sender, socket_receiver) = sync_channel(8);
+    use std::sync::Arc;
     let poll = Poll::new()?;
-    let accept_notify = AcceptNotify::new(Waker::new(poll.registry(), NOTIFY)?);
-    let worker = stop_manager.add_listener("main_udp".into(), {
-        let accept_notify = accept_notify.clone();
-        move || {
-            if let Err(e) = accept_notify.stop() {
-                log::error!("{:?}", e);
-            }
+    let waker = Arc::new(Waker::new(poll.registry(), NOTIFY)?);
+    let _waker = waker.clone();
+    let worker = stop_manager.add_listener("main_udp".into(), move || {
+        if let Err(e) = waker.wake() {
+            log::error!("{:?}", e);
         }
     })?;
-    context.set_main_socket_sender(AcceptSocketSender::new(accept_notify.clone(), socket_sender));
     thread::Builder::new()
         .name("mainUdp".into())
         .spawn(move || {
-            if let Err(e) =
-                main_udp_listen0(poll, recv_handler, context, accept_notify, socket_receiver)
-            {
+            if let Err(e) = main_udp_listen0(poll, recv_handler, context) {
                 log::error!("{:?}", e);
             }
+            drop(_waker);
             worker.stop_all();
         })?;
     Ok(())
@@ -248,25 +244,20 @@ pub fn main_udp_listen0<H>(
     mut poll: Poll,
     recv_handler: H,
     context: ChannelContext,
-    accept_notify: AcceptNotify,
-    accept_receiver: Receiver<Option<Vec<UdpSocket>>>,
 ) -> io::Result<()>
 where
     H: RecvChannelHandler,
 {
     let mut buf = [0; BUFFER_SIZE];
-    let mut udps = Vec::with_capacity(context.main_len());
+    let mut udps = Vec::with_capacity(context.main_udp_socket.len());
 
-    {
-        let main_sockets = context.main_udp_socket.read();
-        for (index, udp) in main_sockets.iter().enumerate() {
-            let udp_socket = udp.try_clone()?;
-            udp_socket.set_nonblocking(true)?;
-            let mut mio_udp = UdpSocket::from_std(udp_socket);
-            poll.registry()
-                .register(&mut mio_udp, Token(index + 1), Interest::READABLE)?;
-            udps.push(mio_udp);
-        }
+    for (index, udp) in context.main_udp_socket.iter().enumerate() {
+        let udp_socket = udp.try_clone()?;
+        udp_socket.set_nonblocking(true)?;
+        let mut mio_udp = UdpSocket::from_std(udp_socket);
+        poll.registry()
+            .register(&mut mio_udp, Token(index + 1), Interest::READABLE)?;
+        udps.push(mio_udp);
     }
 
     let mut events = Events::with_capacity(udps.len());
@@ -278,34 +269,7 @@ where
         }
         for x in events.iter() {
             let index = match x.token() {
-                NOTIFY => {
-                    if accept_notify.is_stop() {
-                        return Ok(());
-                    }
-                    if accept_notify.is_add_socket() {
-                        while let Ok(option) = accept_receiver.try_recv() {
-                            let socket_list = match option {
-                                Some(socket_list) => socket_list,
-                                None => continue,
-                            };
-                            for mut udp_socket in udps.drain(..) {
-                                if let Err(e) = udp_socket.deregister(poll.registry()) {
-                                    log::error!("deregister {:?}", e);
-                                }
-                            }
-                            for (idx, mut udp_socket) in socket_list.into_iter().enumerate() {
-                                poll.registry().register(
-                                    &mut udp_socket,
-                                    Token(idx + 1),
-                                    Interest::READABLE,
-                                )?;
-                                udps.push(udp_socket);
-                            }
-                            log::info!("主通道 socket 已重建,通道数:{}", udps.len());
-                        }
-                    }
-                    continue;
-                }
+                NOTIFY => return Ok(()),
                 // 0的位置留给NOTIFY了，这里要再减回去，因为路由是通过index来找到对应udp的
                 Token(index) => index - 1,
             };

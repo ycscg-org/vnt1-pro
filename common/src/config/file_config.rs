@@ -49,6 +49,8 @@ pub struct FileConfig {
     // 允许传递wg流量
     pub allow_wire_guard: bool,
     pub local_dev: Option<String>,
+    pub disable_relay: bool,
+    pub hook: Option<String>,
 }
 
 impl Default for FileConfig {
@@ -66,7 +68,7 @@ impl Default for FileConfig {
                 .to_str()
                 .unwrap_or("UnknownName")
                 .to_string(),
-            server_address: "nat1.wherewego.top:29872".to_string(),
+            server_address: "vnt.wherewego.top:29872".to_string(),
             stun_server,
             dns: vec![],
             in_ips: vec![],
@@ -95,6 +97,8 @@ impl Default for FileConfig {
             disable_stats: false,
             allow_wire_guard: false,
             local_dev: None,
+            disable_relay: false,
+            hook: None,
         }
     }
 }
@@ -184,6 +188,8 @@ pub fn read_config(file_path: &str) -> anyhow::Result<(Config, Vec<String>, bool
         !file_conf.disable_stats,
         file_conf.allow_wire_guard,
         file_conf.local_dev,
+        file_conf.disable_relay,
+        file_conf.hook,
     )?;
 
     Ok((config, file_conf.vnt_mapping, file_conf.cmd))

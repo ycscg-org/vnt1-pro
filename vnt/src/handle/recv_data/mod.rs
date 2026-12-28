@@ -94,6 +94,7 @@ impl<Call: VntCallback, Device: DeviceWrite> RecvDataHandler<Call, Device> {
         handshake: Handshake,
         #[cfg(feature = "integrated_tun")]
         tun_device_helper: crate::tun_tap_device::tun_create_helper::TunDeviceHelper,
+        disable_relay: bool,
     ) -> Self {
         let client_relay = config_info.client_relay;
         let server = ServerPacketHandler::new(
@@ -122,7 +123,7 @@ impl<Call: VntCallback, Device: DeviceWrite> RecvDataHandler<Call, Device> {
             #[cfg(feature = "ip_proxy")]
             ip_proxy_map,
         );
-        let turn = TurnPacketHandler::new(client_relay);
+        let turn = TurnPacketHandler::new(disable_relay || !client_relay);
         Self {
             current_device,
             turn,

@@ -1,6 +1,6 @@
 [package]
 name = "vn-link-cli"
-version = "1.2.20"
+version = "1.2.17"
 edition = "2021"
 
 [dependencies]
@@ -8,6 +8,12 @@ vn-link = { path = "../vn-link", default-features = false }
 common = { path = "../common", default-features = false }
 tokio = { version = "1.37.0", features = ["full"] }
 log = "0.4.17"
+
+[target.x86_64-pc-windows-msvc.build-dependencies]
+thunk-rs = { version = "0.3.3", features = ["win7"] }
+
+[target.i686-pc-windows-msvc.build-dependencies]
+thunk-rs = { version = "0.3.3", features = ["win7"] }
 
 [features]
 default = ["default-feature"]

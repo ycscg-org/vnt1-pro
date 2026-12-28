@@ -76,10 +76,12 @@ pub struct BaseConfigInfo {
     pub device_name: Option<String>,
     pub allow_wire_guard: bool,
     pub default_interface: LocalInterface,
+    pub hook: Option<String>,
     // 本机代理的局域网网段，注册时上报给服务端
     pub out_ips: Vec<(u32, u32)>,
     // 是否自动应用服务端下发的其他节点子网路由，默认开启
     pub auto_peer_route: bool,
+    // 是否启用客户端对等中继(为其他节点转发数据)，默认开启
     pub client_relay: bool,
 }
 
@@ -102,6 +104,7 @@ impl BaseConfigInfo {
         device_name: Option<String>,
         allow_wire_guard: bool,
         default_interface: LocalInterface,
+        hook: Option<String>,
         out_ips: Vec<(u32, u32)>,
         auto_peer_route: bool,
         client_relay: bool,
@@ -124,6 +127,7 @@ impl BaseConfigInfo {
             device_name,
             allow_wire_guard,
             default_interface,
+            hook,
             out_ips,
             auto_peer_route,
             client_relay,

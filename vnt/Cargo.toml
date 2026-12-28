@@ -1,11 +1,12 @@
 [package]
 name = "vnt"
-version = "1.2.20"
+version = "1.2.17"
 edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
+http_req = { git = "https://github.com/lmq8267/http_req.git", default-features = false, features = ["rust-tls"] }
 tun-rs = { version = "2", optional = true, features = ["experimental"] }
 packet = { path = "./packet" }
 bytes = "1.5.0"
@@ -37,7 +38,7 @@ crossbeam-queue = "0.3.11"
 anyhow = "1.0.82"
 dns-parser = "0.8.0"
 
-tokio = { version = "1.37.0", features = ["full"] }
+tokio = { version = "1.46.1", features = ["full"] }
 
 lz4_flex = { version = "0.11", default-features = false, optional = true }
 zstd = { version = "0.13.1", optional = true }
@@ -45,20 +46,39 @@ zstd = { version = "0.13.1", optional = true }
 fnv = "1.0.7"
 igd = { version = "0.12.1", optional = true }
 tokio-tungstenite = { version = "0.23.1", optional = true }
-rustls = { version = "0.23.0", features = ["ring"], default-features = false, optional = true }
+rustls = { version = "0.23.0", features = ["ring", "tls12"], default-features = false, optional = true }
 
 network-interface = "2.0.0"
 
 futures-util = "0.3.30"
+
+[target.'cfg(any(target_os = "ios", target_os = "tvos"))'.dependencies]
+lazy_static = "1.4"
+uuid = { version = "1.0", features = ["v4"] }
+log4rs = "1.2.0"
+
 [target.'cfg(target_os = "windows")'.dependencies]
+winreg = "0.55.0"
 libloading = "0.8.0"
-windows-sys = { version = "0.59.0", features = ["Win32_Foundation",
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
     "Win32_NetworkManagement",
     "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
     "Win32_System_IO",
     "Win32_System_Threading",
-    "Win32_System_WindowsProgramming", ] }
+    "Win32_System_WindowsProgramming",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_System_Registry",
+] }
+windows = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+] }
 
 [build-dependencies]
 protobuf-codegen = "=3.2.0"

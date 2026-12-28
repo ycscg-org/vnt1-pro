@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::time::Duration;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs};
+use std::time::{Duration, Instant};
 
 use crate::channel::punch::NatType;
 use crate::channel::socket::{bind_udp, LocalInterface};
@@ -87,7 +87,17 @@ pub fn stun_test_nat0(
 }
 
 fn test_nat(udp: &UdpSocket, stun_server: &String) -> io::Result<HashSet<SocketAddr>> {
-    udp.connect(stun_server)?;
+    // 这里使用的是IPv4 socket，显式选择IPv4解析结果，避免双栈环境解析顺序导致连接失败
+    let stun_addr = stun_server
+        .to_socket_addrs()?
+        .find(|addr| addr.is_ipv4())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("stun {} 没有可用的ipv4地址", stun_server),
+            )
+        })?;
+    udp.connect(stun_addr)?;
     let tid = rand::thread_rng().next_u64() as u128;
     let mut addr = HashSet::new();
     let (mapped_addr1, changed_addr1) = test_nat_(&udp, stun_server, true, true, tid)?;
@@ -95,7 +105,7 @@ fn test_nat(udp: &UdpSocket, stun_server: &String) -> io::Result<HashSet<SocketA
         addr.insert(mapped_addr1);
     }
     if let Some(changed_addr1) = changed_addr1 {
-        if udp.connect(changed_addr1).is_ok() {
+        if changed_addr1.is_ipv4() && udp.connect(changed_addr1).is_ok() {
             match test_nat_(&udp, stun_server, false, false, tid + 1) {
                 Ok((mapped_addr2, _)) => {
                     if mapped_addr2.is_ipv4() {
@@ -176,6 +186,55 @@ fn test_nat_(
     Err(io::Error::new(io::ErrorKind::Other, "stun response err"))
 }
 
+/// 探测目标地址的UDP是否可作为STUN服务器使用。
+/// 只有收到对应事务的STUN Binding响应才认为可通，避免把不通或非STUN地址追加到stun列表。
+pub fn udp_stun_reachable(addr: SocketAddr) -> bool {
+    if !addr.is_ipv4() {
+        return false;
+    }
+    let udp = match UdpSocket::bind("0.0.0.0:0") {
+        Ok(udp) => udp,
+        Err(e) => {
+            log::warn!("stun探测创建socket失败 {:?}: {:?}", addr, e);
+            return false;
+        }
+    };
+    if let Err(e) = udp.set_read_timeout(Some(Duration::from_millis(400))) {
+        log::warn!("stun探测设置超时失败 {:?}: {:?}", addr, e);
+        return false;
+    }
+    let request = send_stun_request();
+    let deadline = Instant::now() + Duration::from_millis(800);
+    loop {
+        if let Err(e) = udp.send_to(&request, addr) {
+            log::warn!("stun探测发送失败 {:?}: {:?}", addr, e);
+            return false;
+        }
+        let mut buf = [0u8; 1024];
+        loop {
+            match udp.recv_from(&mut buf) {
+                Ok((len, from)) if from == addr => {
+                    if len >= 20 && recv_stun_response(&buf[..len]).is_some() {
+                        return true;
+                    }
+                    // 同地址返回了非STUN/非本事务响应，不能作为stun服务器
+                    return false;
+                }
+                Ok(_) => {
+                    // 忽略其他来源的包，继续在本次超时内等待目标响应
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+    }
+}
+
 fn stun_addr(addr: stun_format::SocketAddr) -> SocketAddr {
     match addr {
         stun_format::SocketAddr::V4(ip, port) => {
@@ -203,6 +262,9 @@ pub fn send_stun_request() -> Vec<u8> {
 }
 
 pub fn recv_stun_response(buf: &[u8]) -> Option<SocketAddr> {
+    if buf.len() < 20 || buf[0] != 0x01 || buf[1] != 0x01 {
+        return None;
+    }
     let msg = stun_format::Msg::from(buf);
     if let Some(tid) = msg.tid() {
         if tid & TAG != TAG {

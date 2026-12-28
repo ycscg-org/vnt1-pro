@@ -103,7 +103,6 @@ impl ExternalRoute {
             .collect::<Vec<(Ipv4Addr, Ipv4Addr)>>()
     }
 }
-
 // 目标网段，子网掩码
 #[derive(Clone)]
 pub struct AllowExternalRoute {

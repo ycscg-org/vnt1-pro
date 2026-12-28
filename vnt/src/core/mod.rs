@@ -27,10 +27,6 @@ pub struct Config {
     pub stun_server: Vec<String>,
     pub in_ips: Vec<(u32, u32, Ipv4Addr)>,
     pub out_ips: Vec<(u32, u32)>,
-    // 是否自动应用服务端下发的其他节点子网路由(--no-peer-route 关闭)，默认开启
-    pub auto_peer_route: bool,
-    // 是否启用客户端对等中继(为其他节点转发数据)，默认开启
-    pub client_relay: bool,
     pub password: Option<String>,
     pub mtu: Option<u32>,
     pub protocol: ConnectProtocol,
@@ -59,6 +55,12 @@ pub struct Config {
     pub allow_wire_guard: bool,
     pub local_ipv4: Option<Ipv4Addr>,
     pub local_interface: LocalInterface,
+    pub disable_relay: bool,
+    pub hook: Option<String>,
+    // 是否自动应用服务端下发的其他节点子网路由，默认开启
+    pub auto_peer_route: bool,
+    // 是否启用客户端对等中继(为其他节点转发数据)，默认开启
+    pub client_relay: bool,
 }
 
 impl Config {
@@ -99,17 +101,25 @@ impl Config {
         // 允许传递wg流量
         allow_wire_guard: bool,
         local_dev: Option<String>,
+        disable_relay: bool,
+        hook: Option<String>,
     ) -> anyhow::Result<Self> {
-        for x in stun_server.iter_mut() {
-            if !x.contains(":") {
-                x.push_str(":3478");
-            }
-        }
         for x in name_servers.iter_mut() {
             if Ipv6Addr::from_str(x).is_ok() {
                 x.push_str(":53");
             } else if !x.contains(":") {
                 x.push_str(":53");
+            }
+        }
+        for x in stun_server.iter_mut() {
+            let lower = x.to_lowercase();
+            // txt:/http:/https: 前缀保留到NatTest运行时解析并支持不通时刷新
+            if lower.starts_with("txt:") || lower.starts_with("http:") || lower.starts_with("https:")
+            {
+                continue;
+            }
+            if !x.contains(":") {
+                x.push_str(":3478");
             }
         }
         if token.is_empty() || token.len() > 128 {
@@ -121,28 +131,31 @@ impl Config {
         if name.is_empty() || name.len() > 128 {
             return Err(anyhow!("name too long"));
         }
-        let mut server_address_str = server_address_str.to_lowercase();
+        let mut server_address_str = server_address_str;
+        let server_address_lower = server_address_str.to_lowercase();
         let mut _query_dns = true;
         let mut protocol = ConnectProtocol::UDP;
-        if server_address_str.starts_with("ws://") {
+        if server_address_lower.starts_with("ws://") {
             #[cfg(not(feature = "ws"))]
             Err(anyhow!("Ws not supported"))?;
             protocol = ConnectProtocol::WS;
             _query_dns = false;
+            server_address_str = format!("ws://{}", &server_address_str["ws://".len()..]);
         }
-        if server_address_str.starts_with("wss://") {
+        if server_address_lower.starts_with("wss://") {
             #[cfg(not(feature = "wss"))]
             Err(anyhow!("Wss not supported"))?;
             protocol = ConnectProtocol::WSS;
             _query_dns = false;
+            server_address_str = format!("wss://{}", &server_address_str["wss://".len()..]);
         }
 
         let mut server_address = "0.0.0.0:0".parse().unwrap();
         if _query_dns {
-            if let Some(s) = server_address_str.strip_prefix("udp://") {
-                server_address_str = s.to_string();
-            } else if let Some(s) = server_address_str.strip_prefix("tcp://") {
-                server_address_str = s.to_string();
+            if server_address_lower.starts_with("udp://") {
+                server_address_str = server_address_str["udp://".len()..].to_string();
+            } else if server_address_lower.starts_with("tcp://") {
+                server_address_str = server_address_str["tcp://".len()..].to_string();
                 protocol = ConnectProtocol::TCP;
             }
             let address_result = dns_query_all(
@@ -156,16 +169,17 @@ impl Config {
                         server_address = resolved_address;
                     }
                     Err(e) => {
-                        log::error!("选择服务器地址失败: {}", e);
-                        println!("选择服务器地址失败: {}", e);
+                        log::error!("Failed to choose address: {}", e);
+                        println!("Failed to choose address: {}", e);
                     }
                 },
                 Err(e) => {
-                    log::error!("DNS解析失败: {}", e);
-                    println!("DNS解析失败: {}", e);
+                    log::error!("DNS query failed: {}", e);
+                    println!("DNS query failed: {}", e);
                 }
             }
         }
+
         #[cfg(feature = "port_mapping")]
         let port_mapping_list = crate::port_mapping::convert(port_mapping_list)?;
 
@@ -174,10 +188,19 @@ impl Config {
         }
         in_ips.sort_by(|(dest1, _, _), (dest2, _, _)| dest2.cmp(dest1));
         let (local_interface, local_ipv4) = if let Some(local_dev) = local_dev {
-            let (default_interface, ip) = crate::channel::socket::get_interface(local_dev)?;
-            log::info!("default_interface = {:?} local_ip= {ip}", default_interface);
-            (default_interface, Some(ip))
+            match crate::channel::socket::get_interface(local_dev.clone()) {
+                Ok((default_interface, ip)) => {
+                    log::info!("已绑定网卡: {:?} IP={}", default_interface, ip);
+                    (default_interface, Some(ip))
+                }
+                Err(e) => {
+                    log::warn!("无法识别网卡 '{}': {}", local_dev, e);
+                    log::warn!("将不绑定特定网卡，由系统自动路由");
+                    (LocalInterface::default(), None)
+                }
+            }
         } else {
+            log::info!("未指定 --local-dev 参数，不绑定特定网卡（由系统自动路由）");
             (LocalInterface::default(), None)
         };
         Ok(Self {
@@ -207,7 +230,7 @@ impl Config {
             ports,
             first_latency,
             #[cfg(feature = "integrated_tun")]
-            #[cfg(not(target_os = "android"))]
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             device_name,
             use_channel_type,
             packet_loss_rate,
@@ -219,6 +242,8 @@ impl Config {
             allow_wire_guard,
             local_ipv4,
             local_interface,
+            disable_relay,
+            hook,
             auto_peer_route: true,
             client_relay: true,
         })

@@ -28,10 +28,11 @@ use crate::handle::{registrar, BaseConfigInfo, ConnectStatus, CurrentDeviceInfo,
 use crate::nat::NatTest;
 use crate::proto::message::{DeviceList, HandshakeResponse, RegistrationResponse};
 use crate::protocol::body::ENCRYPTION_RESERVED;
-use crate::protocol::control_packet::ControlPacket;
+use crate::protocol::control_packet::{self, ControlPacket};
 use crate::protocol::error_packet::InErrorPacket;
 use crate::protocol::{ip_turn_packet, service_packet, NetPacket, Protocol, MAX_TTL};
 use crate::tun_tap_device::vnt_device::DeviceWrite;
+use crate::util::{run_hook, HookInfo};
 use crate::{proto, PeerClientInfo};
 
 /// 处理来源于服务端的包
@@ -114,8 +115,17 @@ impl<Call: VntCallback, Device: DeviceWrite> PacketHandler for ServerPacketHandl
             .route_table
             .update_read_time(&net_packet.source(), &route_key);
         if net_packet.protocol() == Protocol::Error
-            && net_packet.transport_protocol()
-                == crate::protocol::error_packet::Protocol::NoKey.into()
+            && net_packet.transport_protocol() == {
+                #[cfg(any(target_os = "ios", target_os = "tvos"))]
+                {
+                    let protocol_value: u8 = crate::protocol::error_packet::Protocol::NoKey.into();
+                    protocol_value
+                }
+                #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+                {
+                    crate::protocol::error_packet::Protocol::NoKey.into()
+                }
+            }
         {
             //服务端通知客户端上传密钥
             #[cfg(feature = "server_encrypt")]
@@ -145,7 +155,17 @@ impl<Call: VntCallback, Device: DeviceWrite> PacketHandler for ServerPacketHandl
             }
             return Ok(());
         } else if net_packet.protocol() == Protocol::Service
-            && net_packet.transport_protocol() == service_packet::Protocol::HandshakeResponse.into()
+            && net_packet.transport_protocol() == {
+                #[cfg(any(target_os = "ios", target_os = "tvos"))]
+                {
+                    let protocol_value: u8 = service_packet::Protocol::HandshakeResponse.into();
+                    protocol_value
+                }
+                #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+                {
+                    service_packet::Protocol::HandshakeResponse.into()
+                }
+            }
         {
             let response = HandshakeResponse::parse_from_bytes(net_packet.payload())
                 .map_err(|e| anyhow!("HandshakeResponse {:?}", e))?;
@@ -215,6 +235,23 @@ impl<Call: VntCallback, Device: DeviceWrite> PacketHandler for ServerPacketHandl
                 self.register(current_device, context, route_key)?;
             }
 
+            return Ok(());
+        }
+        // 服务端地址回显响应不带加密上下文，且 TCP/WS 控制连接时 route_key.index() 不是 UDP 主端口索引，需按控制协议区分更新
+        if !net_packet.is_encrypt()
+            && net_packet.protocol() == Protocol::Control
+            && net_packet.transport_protocol() == control_packet::Protocol::AddrResponse.into()
+        {
+            if !current_device.is_server_addr(route_key.addr) {
+                log::warn!("忽略非服务端地址的未加密AddrResponse:{:?}", route_key.addr);
+                return Ok(());
+            }
+            let addr_packet = control_packet::AddrPacket::new(net_packet.payload())?;
+            let ip = addr_packet.ipv4();
+            let port = addr_packet.port();
+            if self.nat_test.update_addr(route_key.index(), ip, port) {
+                log::info!("服务端回显公网地址:{ip}:{port},index={}", route_key.index());
+            }
             return Ok(());
         }
         //服务端数据解密
@@ -333,8 +370,13 @@ impl<Call: VntCallback, Device: DeviceWrite> ServerPacketHandler<Call, Device> {
                         .add_route_if_absent(virtual_gateway, route);
                     let public_ip = response.public_ip.into();
                     let public_port = response.public_port as u16;
-                    self.nat_test
-                        .update_addr(route_key.index(), public_ip, public_port);
+                    if route_key.protocol().is_udp() {
+                        self.nat_test
+                            .update_addr(route_key.index(), public_ip, public_port);
+                    } else {
+                        // TCP/WS 注册连接的端口不是主 UDP 端口，只记录公网 IP；UDP 端口由 AddrRequest 回显更新
+                        self.nat_test.update_public_ip(public_ip);
+                    }
                     if route_key.protocol().is_tcp() {
                         log::info!("更新公网tcp端口 {public_port}");
                         self.nat_test.update_tcp_port(public_port);
@@ -429,7 +471,7 @@ impl<Call: VntCallback, Device: DeviceWrite> ServerPacketHandler<Call, Device> {
                                         "device_fd == 0".into(),
                                     ));
                                 } else {
-                                    match tun_rs::platform::Device::from_fd(device_fd as _) {
+                                    match unsafe { tun_rs::SyncDevice::from_fd(device_fd as _) } {
                                         Ok(device) => {
                                             if let Err(e) = self.tun_device_helper.start(
                                                 Arc::new(device),
@@ -454,6 +496,17 @@ impl<Call: VntCallback, Device: DeviceWrite> ServerPacketHandler<Call, Device> {
                     }
                     self.set_device_info_list(response.device_info_list, response.epoch as _);
                     if old.status.offline() {
+                        self.run_hook(
+                            "up",
+                            Some(route_key),
+                            context
+                                .local_port_by_key(&route_key)
+                                .or_else(|| context.default_local_port()),
+                            None,
+                            Some(virtual_ip),
+                            None,
+                            "registered",
+                        );
                         self.callback.success();
                     }
                 }
@@ -651,6 +704,17 @@ impl<Call: VntCallback, Device: DeviceWrite> ServerPacketHandler<Call, Device> {
                 crate::handle::change_status(&self.current_device, ConnectStatus::Connecting);
                 let err = ErrorInfo::new(ErrorType::Disconnect);
                 self.callback.error(err);
+                self.run_hook(
+                    "down",
+                    Some(route_key),
+                    context
+                        .local_port_by_key(&route_key)
+                        .or_else(|| context.default_local_port()),
+                    None,
+                    Some(_current_device.virtual_ip),
+                    None,
+                    "server_disconnect",
+                );
                 //掉线epoch要归零
                 {
                     let mut dev = self.device_map.lock();
@@ -729,5 +793,51 @@ impl<Call: VntCallback, Device: DeviceWrite> ServerPacketHandler<Call, Device> {
             _ => {}
         }
         Ok(())
+    }
+    fn run_hook(
+        &self,
+        event: &'static str,
+        route_key: Option<RouteKey>,
+        local_port: Option<u16>,
+        old_local_port: Option<u16>,
+        virtual_ip: Option<Ipv4Addr>,
+        reconnect_count: Option<usize>,
+        reason: &'static str,
+    ) {
+        let Some(mut hook) = HookInfo::new(self.config_info.hook.as_deref(), event) else {
+            return;
+        };
+        #[cfg(all(
+            feature = "integrated_tun",
+            any(target_os = "windows", target_os = "linux", target_os = "macos")
+        ))]
+        {
+            hook = hook.tun_name(Some(
+                self.config_info
+                    .device_name
+                    .clone()
+                    .unwrap_or_else(|| "vnt-tun".into()),
+            ));
+        }
+        hook = hook
+            .local_port(local_port)
+            .old_local_port(old_local_port)
+            .device_name(Some(self.config_info.name.clone()))
+            .device_id(Some(self.config_info.device_id.clone()))
+            .server_addr(Some(self.config_info.server_addr.clone()))
+            .virtual_ip(virtual_ip.filter(|ip| !ip.is_unspecified()))
+            .reconnect_count(reconnect_count)
+            .reason(reason);
+        if let Some(route_key) = route_key {
+            hook = hook
+                .remote_addr(Some(route_key.addr))
+                .protocol(match route_key.protocol() {
+                    crate::channel::ConnectProtocol::UDP => "udp",
+                    crate::channel::ConnectProtocol::TCP => "tcp",
+                    crate::channel::ConnectProtocol::WS => "ws",
+                    crate::channel::ConnectProtocol::WSS => "wss",
+                });
+        }
+        run_hook(hook);
     }
 }
