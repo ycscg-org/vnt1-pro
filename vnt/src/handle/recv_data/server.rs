@@ -645,7 +645,41 @@ impl<Call: VntCallback, Device: DeviceWrite> ServerPacketHandler<Call, Device> {
             }
         }
     }
-    #[cfg(not(all(feature = "integrated_tun", target_os = "linux")))]
+    /// 把服务端下发的其他客户端子网路由同步到系统路由表(仅 windows)
+    #[cfg(all(feature = "integrated_tun", target_os = "windows"))]
+    fn sync_system_route(&self, added: &[(u32, u32)], removed: &[(u32, u32)]) {
+        if added.is_empty() && removed.is_empty() {
+            return;
+        }
+        let device_name = self
+            .config_info
+            .device_name
+            .clone()
+            .unwrap_or_else(|| "vnt-tun".to_string());
+        let route_index = match crate::channel::socket::get_interface(device_name.clone()) {
+            Ok((iface, _ip)) => iface.index,
+            Err(e) => {
+                log::warn!("无法获取网卡 {} 的接口索引，已跳过子网路由同步: {:?}", device_name, e);
+                return;
+            }
+        };
+        for (network, mask) in added {
+            let dest = Ipv4Addr::from(*network);
+            let netmask = Ipv4Addr::from(*mask);
+            match crate::tun_tap_device::add_route(route_index, dest, netmask) {
+                Ok(_) => log::info!("已下发子网路由 {}/{} if {}", dest, u32::from(netmask).count_ones(), route_index),
+                Err(e) => log::warn!("添加子网路由失败 {}/{} {:?}", dest, u32::from(netmask).count_ones(), e),
+            }
+        }
+        for (network, mask) in removed {
+            let dest = Ipv4Addr::from(*network);
+            let netmask = Ipv4Addr::from(*mask);
+            if let Err(e) = crate::tun_tap_device::delete_route(route_index, dest, netmask) {
+                log::warn!("删除子网路由失败 {}/{} {:?}", dest, u32::from(netmask).count_ones(), e);
+            }
+        }
+    }
+    #[cfg(not(all(feature = "integrated_tun", any(target_os = "linux", target_os = "windows"))))]
     fn sync_system_route(&self, _added: &[(u32, u32)], _removed: &[(u32, u32)]) {}
     fn register(
         &self,

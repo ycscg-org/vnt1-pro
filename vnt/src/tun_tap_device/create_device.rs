@@ -276,6 +276,13 @@ pub fn add_route(index: u32, dest: Ipv4Addr, netmask: Ipv4Addr) -> io::Result<()
 }
 
 #[cfg(target_os = "windows")]
+pub fn delete_route(_index: u32, address: Ipv4Addr, netmask: Ipv4Addr) -> io::Result<()> {
+    // Windows 的 route delete 不带 if 索引，按目标网络+掩码删除
+    let cmd = format!("route delete {:?} mask {:?}", address, netmask);
+    exe_cmd(&cmd)
+}
+
+#[cfg(target_os = "windows")]
 pub fn exe_cmd(cmd: &str) -> io::Result<()> {
     use std::os::windows::process::CommandExt;
     println!("exe cmd: {}", cmd);

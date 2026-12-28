@@ -16,7 +16,7 @@ pub trait VntSocketTrait {
 
 #[derive(Clone, Debug, Default)]
 pub struct LocalInterface {
-    index: u32,
+    pub index: u32,
     #[cfg(unix)]
     name: Option<String>,
 }

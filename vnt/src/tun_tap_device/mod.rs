@@ -2,7 +2,7 @@
 #[cfg(feature = "integrated_tun")]
 pub use create_device::create_device;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 #[cfg(feature = "integrated_tun")]
 pub use create_device::{add_route, delete_route};
 
