@@ -68,7 +68,7 @@ pub struct ServerPacketHandler<Call, Device> {
     tun_rebuild_serial: Arc<Mutex<()>>,
 }
 
-impl<Call, Device> ServerPacketHandler<Call, Device> {
+impl<Call: VntCallback, Device> ServerPacketHandler<Call, Device> {
     pub fn new(
         #[cfg(feature = "server_encrypt")] rsa_cipher: Arc<Mutex<Option<RsaCipher>>>,
         server_cipher: Cipher,
