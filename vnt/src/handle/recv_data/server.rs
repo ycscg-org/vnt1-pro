@@ -4,12 +4,19 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 #[cfg(feature = "server_encrypt")]
-use std::time::{Duration, Instant};
+use std::time::Instant;
+#[cfg(any(
+    feature = "server_encrypt",
+    all(feature = "integrated_tun", target_os = "android")
+))]
+use std::time::Duration;
 
 use crossbeam_utils::atomic::AtomicCell;
 use packet::icmp::{icmp, Kind};
 use packet::ip::ipv4;
 use packet::ip::ipv4::packet::IpV4Packet;
+#[cfg(all(feature = "integrated_tun", target_os = "android"))]
+use parking_lot::Condvar;
 use parking_lot::Mutex;
 use protobuf::Message;
 
@@ -53,6 +60,12 @@ pub struct ServerPacketHandler<Call, Device> {
     handshake: Handshake,
     #[cfg(feature = "integrated_tun")]
     tun_device_helper: crate::tun_tap_device::tun_create_helper::TunDeviceHelper,
+    // Android：子网路由变化后重建 VPN 接口的节流器（200ms 合并窗口）
+    #[cfg(all(feature = "integrated_tun", target_os = "android"))]
+    route_rebuild: RouteRebuildThrottle<Call>,
+    // Android：串行化“重建 VPN 接口”，避免主流程与节流线程同时 establish
+    #[cfg(all(feature = "integrated_tun", target_os = "android"))]
+    tun_rebuild_serial: Arc<Mutex<()>>,
 }
 
 impl<Call, Device> ServerPacketHandler<Call, Device> {
@@ -70,6 +83,18 @@ impl<Call, Device> ServerPacketHandler<Call, Device> {
         #[cfg(feature = "integrated_tun")]
         tun_device_helper: crate::tun_tap_device::tun_create_helper::TunDeviceHelper,
     ) -> Self {
+        #[cfg(all(feature = "integrated_tun", target_os = "android"))]
+        let tun_rebuild_serial = Arc::new(Mutex::new(()));
+        #[cfg(all(feature = "integrated_tun", target_os = "android"))]
+        let route_rebuild = RouteRebuildThrottle::new(AndroidTunRebuildCtx {
+            mtu: config_info.mtu,
+            allow_wire_guard: config_info.allow_wire_guard,
+            current_device: current_device.clone(),
+            external_route: external_route.clone(),
+            callback: callback.clone(),
+            tun_device_helper: tun_device_helper.clone(),
+            serial: tun_rebuild_serial.clone(),
+        });
         Self {
             #[cfg(feature = "server_encrypt")]
             rsa_cipher,
@@ -90,6 +115,10 @@ impl<Call, Device> ServerPacketHandler<Call, Device> {
             handshake,
             #[cfg(feature = "integrated_tun")]
             tun_device_helper,
+            #[cfg(all(feature = "integrated_tun", target_os = "android"))]
+            route_rebuild,
+            #[cfg(all(feature = "integrated_tun", target_os = "android"))]
+            tun_rebuild_serial,
         }
     }
 }
@@ -429,6 +458,8 @@ impl<Call: VntCallback, Device: DeviceWrite> ServerPacketHandler<Call, Device> {
                         self.callback.create_device(device_config);
                         #[cfg(feature = "integrated_tun")]
                         {
+                            // Android 的停止/重建统一在 rebuild_android_tun_device 内部完成
+                            #[cfg(not(target_os = "android"))]
                             self.tun_device_helper.stop();
                             #[cfg(any(
                                 target_os = "windows",
@@ -456,41 +487,19 @@ impl<Call: VntCallback, Device: DeviceWrite> ServerPacketHandler<Call, Device> {
                             }
                             #[cfg(target_os = "android")]
                             {
-                                let device_config = crate::handle::callback::DeviceConfig::new(
+                                // 虚拟IP变化必须立即生效；与“子网路由变化重建”共用同一把串行锁
+                                let _serial = self.tun_rebuild_serial.lock();
+                                rebuild_android_tun_device(
                                     self.config_info.mtu,
+                                    self.config_info.allow_wire_guard,
                                     virtual_ip,
                                     virtual_netmask,
                                     virtual_gateway,
                                     virtual_network,
-                                    self.external_route.to_route(),
+                                    &self.external_route,
+                                    &self.callback,
+                                    &self.tun_device_helper,
                                 );
-                                let device_fd = self.callback.generate_tun(device_config);
-                                if device_fd == 0 {
-                                    self.callback.error(ErrorInfo::new_msg(
-                                        ErrorType::FailedToCrateDevice,
-                                        "device_fd == 0".into(),
-                                    ));
-                                } else {
-                                    match unsafe { tun_rs::SyncDevice::from_fd(device_fd as _) } {
-                                        Ok(device) => {
-                                            if let Err(e) = self.tun_device_helper.start(
-                                                Arc::new(device),
-                                                self.config_info.allow_wire_guard,
-                                            ) {
-                                                self.callback.error(ErrorInfo::new_msg(
-                                                    ErrorType::FailedToCrateDevice,
-                                                    format!("{:?}", e),
-                                                ));
-                                            }
-                                        }
-                                        Err(e) => {
-                                            self.callback.error(ErrorInfo::new_msg(
-                                                ErrorType::FailedToCrateDevice,
-                                                format!("{:?}", e),
-                                            ));
-                                        }
-                                    }
-                                }
                             }
                         }
                     }
@@ -679,7 +688,30 @@ impl<Call: VntCallback, Device: DeviceWrite> ServerPacketHandler<Call, Device> {
             }
         }
     }
-    #[cfg(not(all(feature = "integrated_tun", any(target_os = "linux", target_os = "windows"))))]
+    /// 把服务端下发的其他客户端子网路由同步到系统路由表(仅 android)
+    ///
+    /// Android 的全网流量必须走 VpnService，而 VpnService.Builder.addRoute 只能在
+    /// establish() 之前声明、接口建立后无法再增删路由；因此不能像 Linux/Windows 那样
+    /// 直接下发 route 命令，只能“重建一次 VPN 接口”，把最新的“手动入站网段 + 已下发子网路由”
+    /// 重新声明进去。重建代价较高（App 侧要重新 establish），这里走 200ms 合并窗口，
+    /// 把一波设备上下线/网段变更合并成一次重建。
+    #[cfg(all(feature = "integrated_tun", target_os = "android"))]
+    fn sync_system_route(&self, added: &[(u32, u32)], removed: &[(u32, u32)]) {
+        if added.is_empty() && removed.is_empty() {
+            return;
+        }
+        log::info!(
+            "安卓子网路由变化 added={:?} removed={:?}，进入 {}ms 合并窗口后重建 VPN 接口",
+            added,
+            removed,
+            ANDROID_ROUTE_REBUILD_THROTTLE_MS
+        );
+        self.route_rebuild.request();
+    }
+    #[cfg(not(all(
+        feature = "integrated_tun",
+        any(target_os = "linux", target_os = "windows", target_os = "android")
+    )))]
     fn sync_system_route(&self, _added: &[(u32, u32)], _removed: &[(u32, u32)]) {}
     fn register(
         &self,
@@ -873,5 +905,197 @@ impl<Call: VntCallback, Device: DeviceWrite> ServerPacketHandler<Call, Device> {
                 });
         }
         run_hook(hook);
+    }
+}
+
+// ==================== Android：子网路由同步（重建 VPN 接口 + 200ms 节流） ====================
+
+/// 安卓子网路由变化的合并窗口（毫秒）。
+/// 一波设备上下线 / 网段变更往往在几十毫秒内连续到达，若每条变化都重建一次 VPN 接口，
+/// 会造成多次 establish 抖动；这里把窗口内的变化合并成一次重建。
+#[cfg(all(feature = "integrated_tun", target_os = "android"))]
+const ANDROID_ROUTE_REBUILD_THROTTLE_MS: u64 = 200;
+
+/// 执行一次安卓 VPN 接口重建：stop -> generate_tun -> from_fd -> start。
+/// 重建时会把 external_route 中“手动入站网段(-i) + 已下发子网路由”的完整集合通过
+/// DeviceConfig 交给 App，由 VpnService.Builder.addRoute 重新声明进 VPN 路由表。
+#[cfg(all(feature = "integrated_tun", target_os = "android"))]
+fn rebuild_android_tun_device<Call: VntCallback>(
+    mtu: u32,
+    allow_wire_guard: bool,
+    virtual_ip: Ipv4Addr,
+    virtual_netmask: Ipv4Addr,
+    virtual_gateway: Ipv4Addr,
+    virtual_network: Ipv4Addr,
+    external_route: &ExternalRoute,
+    callback: &Call,
+    tun_device_helper: &crate::tun_tap_device::tun_create_helper::TunDeviceHelper,
+) {
+    tun_device_helper.stop();
+    let device_config = crate::handle::callback::DeviceConfig::new(
+        mtu,
+        virtual_ip,
+        virtual_netmask,
+        virtual_gateway,
+        virtual_network,
+        external_route.to_route(),
+    );
+    let device_fd = callback.generate_tun(device_config);
+    if device_fd == 0 {
+        callback.error(ErrorInfo::new_msg(
+            ErrorType::FailedToCrateDevice,
+            "device_fd == 0 (安卓 VPN 接口重建失败)".into(),
+        ));
+        return;
+    }
+    match unsafe { tun_rs::SyncDevice::from_fd(device_fd as _) } {
+        Ok(device) => {
+            if let Err(e) = tun_device_helper.start(Arc::new(device), allow_wire_guard) {
+                callback.error(ErrorInfo::new_msg(
+                    ErrorType::FailedToCrateDevice,
+                    format!("{:?}", e),
+                ));
+            }
+        }
+        Err(e) => {
+            callback.error(ErrorInfo::new_msg(
+                ErrorType::FailedToCrateDevice,
+                format!("{:?}", e),
+            ));
+        }
+    }
+}
+
+/// 节流线程重建一次所需的依赖（全部可 Clone，便于移动到后台线程）
+#[cfg(all(feature = "integrated_tun", target_os = "android"))]
+#[derive(Clone)]
+struct AndroidTunRebuildCtx<Call> {
+    mtu: u32,
+    allow_wire_guard: bool,
+    current_device: Arc<AtomicCell<CurrentDeviceInfo>>,
+    external_route: ExternalRoute,
+    callback: Call,
+    tun_device_helper: crate::tun_tap_device::tun_create_helper::TunDeviceHelper,
+    // 与主流程“虚拟IP变化重建”共用，保证同一时刻只有一次 establish
+    serial: Arc<Mutex<()>>,
+}
+
+#[cfg(all(feature = "integrated_tun", target_os = "android"))]
+impl<Call: VntCallback> AndroidTunRebuildCtx<Call> {
+    fn rebuild(&self) {
+        let _serial = self.serial.lock();
+        let current = self.current_device.load();
+        if current.virtual_ip == Ipv4Addr::UNSPECIFIED || !current.status.online() {
+            log::warn!("虚拟IP未就绪或连接已断开，跳过安卓 VPN 接口重建");
+            return;
+        }
+        log::info!(
+            "安卓子网路由已更新，重建 VPN 接口以应用最新路由（共 {} 条）",
+            self.external_route.to_route().len()
+        );
+        rebuild_android_tun_device(
+            self.mtu,
+            self.allow_wire_guard,
+            current.virtual_ip,
+            current.virtual_netmask,
+            current.virtual_gateway,
+            current.virtual_network,
+            &self.external_route,
+            &self.callback,
+            &self.tun_device_helper,
+        );
+    }
+}
+
+#[cfg(all(feature = "integrated_tun", target_os = "android"))]
+struct RouteRebuildThrottleState {
+    generation: u64,
+}
+
+#[cfg(all(feature = "integrated_tun", target_os = "android"))]
+struct RouteRebuildInner<Call> {
+    state: Mutex<RouteRebuildThrottleState>,
+    cv: Condvar,
+    ctx: AndroidTunRebuildCtx<Call>,
+}
+
+/// 安卓子网路由重建节流器（防抖）：合并窗口内不断有新变化时持续顺延，
+/// 直到出现 200ms 安静期才真正重建一次；线程通过 Weak 感知宿主释放后自行退出。
+#[cfg(all(feature = "integrated_tun", target_os = "android"))]
+#[derive(Clone)]
+struct RouteRebuildThrottle<Call> {
+    inner: Arc<RouteRebuildInner<Call>>,
+}
+
+#[cfg(all(feature = "integrated_tun", target_os = "android"))]
+impl<Call: VntCallback> RouteRebuildThrottle<Call> {
+    fn new(ctx: AndroidTunRebuildCtx<Call>) -> Self {
+        let inner = Arc::new(RouteRebuildInner {
+            state: Mutex::new(RouteRebuildThrottleState { generation: 0 }),
+            cv: Condvar::new(),
+            ctx,
+        });
+        let weak = Arc::downgrade(&inner);
+        let thread_ctx = inner.ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("vnt-android-route-rebuild".to_string())
+            .spawn(move || {
+                let mut seen: u64 = 0;
+                'wait: loop {
+                    let inner = match weak.upgrade() {
+                        Some(inner) => inner,
+                        None => return,
+                    };
+                    let mut guard = inner.state.lock();
+                    while guard.generation == seen {
+                        if inner
+                            .cv
+                            .wait_for(&mut guard, Duration::from_millis(200))
+                            .timed_out()
+                        {
+                            // 周期性醒来，确认宿主是否已释放（避免线程长期驻留）
+                            drop(guard);
+                            drop(inner);
+                            if weak.strong_count() == 0 {
+                                return;
+                            }
+                            continue 'wait;
+                        }
+                    }
+                    seen = guard.generation;
+                    drop(guard);
+                    drop(inner);
+
+                    // 防抖窗口：窗口内若又有新的变化，则重新计时
+                    loop {
+                        std::thread::sleep(Duration::from_millis(
+                            ANDROID_ROUTE_REBUILD_THROTTLE_MS,
+                        ));
+                        let inner = match weak.upgrade() {
+                            Some(inner) => inner,
+                            None => return,
+                        };
+                        let guard = inner.state.lock();
+                        let changed = guard.generation != seen;
+                        if changed {
+                            seen = guard.generation;
+                        }
+                        drop(guard);
+                        drop(inner);
+                        if !changed {
+                            break;
+                        }
+                    }
+                    thread_ctx.rebuild();
+                }
+            });
+        Self { inner }
+    }
+
+    /// 请求一次（可能被合并的）重建
+    fn request(&self) {
+        let mut guard = self.inner.state.lock();
+        guard.generation = guard.generation.wrapping_add(1);
+        self.inner.cv.notify_one();
     }
 }
