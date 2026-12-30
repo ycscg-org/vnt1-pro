@@ -68,7 +68,7 @@ impl Default for FileConfig {
                 .to_str()
                 .unwrap_or("UnknownName")
                 .to_string(),
-            server_address: "vnt.wherewego.top:29872".to_string(),
+            server_address: "vnts101.ai99cn.com:29872".to_string(),
             stun_server,
             dns: vec![],
             in_ips: vec![],
