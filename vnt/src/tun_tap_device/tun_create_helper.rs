@@ -17,6 +17,13 @@ use crossbeam_utils::atomic::AtomicCell;
 use parking_lot::Mutex;
 use tun_rs::SyncDevice;
 
+/// 等待 tun 读线程退出的上限。
+///
+/// 读循环靠“poll 超时 + 停止标志”退出（见 `handle/tun_tap/platform.rs`），
+/// 正常在 `TUN_READ_POLL_TIMEOUT_MS`（100ms）内结束；这里只作兜底，
+/// 避免读线程异常卡住时把调用方永久拖死。
+const DEVICE_STOP_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2000);
+
 #[repr(transparent)]
 #[derive(Clone, Default)]
 pub struct DeviceAdapter {
@@ -105,13 +112,24 @@ impl TunDeviceHelper {
         //先停止旧的，再启动新的，改变旧网卡的IP太麻烦
         if let Some(device_stop) = self.device_stop.lock().take() {
             self.device_adapter.remove();
-            loop {
-                device_stop.stop();
-                std::thread::sleep(std::time::Duration::from_millis(300));
-                //确保停止了
-                if device_stop.is_stopped() {
+            // 通知读循环退出：停止标志在 handle/tun_tap/platform.rs 里设置，
+            // 那里靠 poll 超时（100ms）周期醒来检查标志，所以这里不是死等。
+            device_stop.stop();
+            // 必须等读线程真的退出再返回：否则旧 fd 还占着，安卓侧重新 establish()
+            // 拿到的 fd 很可能复用同一个号码，旧读线程就变在读新网卡，甚至在新设备
+            // 建立后把新 fd 关掉。
+            // 但等待必须有上限：读线程一旦异常卡住，绝不能把调用方（安卓的虚拟IP变化
+            // 重建发生在主收包线程里）永久拖死——那会导致整条隧道连虚拟IP都不通。
+            let start = std::time::Instant::now();
+            while !device_stop.is_stopped() {
+                if start.elapsed() >= DEVICE_STOP_WAIT_TIMEOUT {
+                    log::warn!(
+                        "等待 tun 读线程退出超时（{:?}），不再等待，继续后续流程",
+                        DEVICE_STOP_WAIT_TIMEOUT
+                    );
                     break;
                 }
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }
     }
