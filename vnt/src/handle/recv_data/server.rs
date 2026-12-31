@@ -267,9 +267,10 @@ impl<Call: VntCallback, Device: DeviceWrite> PacketHandler for ServerPacketHandl
             return Ok(());
         }
         // 服务端地址回显响应不带加密上下文，且 TCP/WS 控制连接时 route_key.index() 不是 UDP 主端口索引，需按控制协议区分更新
+        let addr_response_protocol: u8 = control_packet::Protocol::AddrResponse.into();
         if !net_packet.is_encrypt()
             && net_packet.protocol() == Protocol::Control
-            && net_packet.transport_protocol() == control_packet::Protocol::AddrResponse.into()
+            && net_packet.transport_protocol() == addr_response_protocol
         {
             if !current_device.is_server_addr(route_key.addr) {
                 log::warn!("忽略非服务端地址的未加密AddrResponse:{:?}", route_key.addr);
